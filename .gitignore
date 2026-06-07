@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+*.egg-info/
+
+# meterd runtime data (bus dirs, ledgers created during runs/tests)
+/runtime/
+*.jsonl
+!tests/**/*.jsonl
+
+# OS
+.DS_Store
