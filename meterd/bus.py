@@ -56,10 +56,15 @@ class Bus:
     # ---- produce ---------------------------------------------------------------
 
     def submit(self, event: Event) -> Path:
-        """Write an event into inbox/ atomically (tmp write + rename)."""
+        """Write an event into inbox/ atomically (tmp write + rename).
+
+        The filename carries the priority ('p<NN>_<event_id>.json') so the dispatcher
+        can order the queue without opening the file. Priority is clamped to 00..99.
+        """
         if event.t_submit is None:
             event.t_submit = time.time()
-        dest = self.inbox / f"{event.event_id}.json"
+        prio = max(0, min(99, int(event.priority)))
+        dest = self.inbox / f"p{prio:02d}_{event.event_id}.json"
         self._atomic_write(dest, event.to_bytes())
         return dest
 
