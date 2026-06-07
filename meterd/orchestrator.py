@@ -84,6 +84,8 @@ class Orchestrator:
         max_queue: int = 0,            # 0 == unbounded
         backpressure: str = "block",   # "block" | "drop"
         num_shards: int = 0,           # 0 == apply on the worker (racy); >0 == partition
+        reclaim_timeout: float = 30.0,  # periodic sweep returns claims older than this
+        reclaim_interval: float = 2.0,
     ):
         self.bus = Bus(root)
         self.ledger = Ledger(self.bus.ledger_path, widen_race_window=widen_race_window)
@@ -91,6 +93,9 @@ class Orchestrator:
         self.num_workers = num_workers
         self.num_shards = num_shards
         self.backpressure = backpressure
+        self.reclaim_timeout = reclaim_timeout
+        self.reclaim_interval = reclaim_interval
+        self._maint: threading.Thread | None = None
 
         self._queue: queue.PriorityQueue[_QItem] = queue.PriorityQueue(maxsize=max_queue)
         self._seq = itertools.count()
@@ -121,6 +126,11 @@ class Orchestrator:
 
     def start(self) -> None:
         self._running.set()
+        # Crash recovery: any file left in processing/ belongs to a crashed predecessor
+        # (with thread workers a live process never strands its own claims). Return them to
+        # the inbox before the watcher scans so they are re-delivered; idempotent apply
+        # makes any already-committed event a no-op. This is the chaos-test recovery path.
+        self.bus.reclaim_stale(older_than_s=0.0)
         for i in range(self.num_shards):
             t = threading.Thread(target=self._shard_loop, args=(i,), name=f"shard-{i}", daemon=True)
             t.start()
@@ -129,12 +139,25 @@ class Orchestrator:
             t = threading.Thread(target=self._worker_loop, name=f"worker-{i}", daemon=True)
             t.start()
             self._workers.append(t)
+        if self.reclaim_timeout > 0:
+            self._maint = threading.Thread(target=self._maintenance_loop, name="maint", daemon=True)
+            self._maint.start()
         self._watcher.start()
 
-    def stop(self, timeout: float = 5.0) -> None:
-        self._watcher.stop()
+    def stop(self, timeout: float = 5.0, drain: bool = False) -> None:
+        """Stop the orchestrator. With drain=True, finish all already-queued work before
+        shutting down (graceful); otherwise stop promptly (un-applied events stay on the
+        bus and are picked up on restart -- crash safety covers the gap either way)."""
+        self._watcher.stop()  # no new dispatch from the watcher
+        if drain:
+            # Enqueue anything still sitting in the inbox, then wait for every queued item
+            # (and every routed shard job) to finish applying.
+            self.drain_inbox_to_queue()
+            self._queue.join()
+            for q in self._shard_queues:
+                q.join()
         self._running.clear()
-        # Drain the worker pool first so any in-flight job is routed to a shard before we
+        # Poison the worker pool first so any in-flight job is routed to a shard before we
         # poison the shards.
         for _ in self._workers:
             self._queue.put(_QItem(*_POISON))
@@ -146,7 +169,24 @@ class Orchestrator:
         for t in self._shard_threads:
             t.join(timeout)
         self._shard_threads.clear()
+        if self._maint is not None:
+            self._maint.join(timeout)
+            self._maint = None
         self.ledger.close()
+
+    def _maintenance_loop(self) -> None:
+        """Periodically return stranded claims (e.g. a worker died with an unexpected
+        error mid-apply) to the inbox. The timeout is far larger than any real apply, so
+        genuinely in-flight files (fresh mtime) are never reclaimed."""
+        while self._running.is_set():
+            self.bus.reclaim_stale(older_than_s=self.reclaim_timeout)
+            self._running_wait(self.reclaim_interval)
+
+    def _running_wait(self, seconds: float) -> None:
+        # Sleep in small slices so shutdown is responsive.
+        end = time.perf_counter() + seconds
+        while self._running.is_set() and time.perf_counter() < end:
+            time.sleep(min(0.1, max(0.0, end - time.perf_counter())))
 
     # ---- produce ---------------------------------------------------------------
 
