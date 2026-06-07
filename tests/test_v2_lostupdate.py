@@ -16,23 +16,23 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
-
 from meterd.event import Event
 from meterd.ledger import Ledger
 from meterd.orchestrator import Orchestrator
 
 N_EVENTS = 5000
+N_SHARDS = 8
 HOT_CUSTOMER = "cust_hot"
 
 
-def _run_same_customer(tmp_path: Path) -> tuple[Orchestrator, float]:
+def _run_same_customer(tmp_path: Path, num_shards: int) -> tuple[Orchestrator, float]:
     orch = Orchestrator(
         tmp_path / "bus",
         num_workers=8,
+        num_shards=num_shards,
         watcher_kind="polling",
         watcher_opts={"interval_s": 0.002},
-        widen_race_window=True,  # widen the RMW window so the race is deterministic
+        widen_race_window=True,  # widen the RMW window: proves the fix, not luck
     )
     orch.start()
     try:
@@ -44,19 +44,17 @@ def _run_same_customer(tmp_path: Path) -> tuple[Orchestrator, float]:
     return orch, float(N_EVENTS)  # oracle: each event adds 1.0
 
 
-@pytest.mark.xfail(
-    reason="v2-before-fix: no same-customer protection -> concurrent RMW loses updates",
-    strict=False,
-)
 def test_same_customer_total_reconciles(tmp_path: Path):
-    orch, oracle = _run_same_customer(tmp_path)
+    """v2-after-fix: partition-by-customer serializes same-key writes -> exact total,
+    even with the race window widened. (At v2-before-fix this was xfail; see git log.)"""
+    orch, oracle = _run_same_customer(tmp_path, num_shards=N_SHARDS)
     assert orch.ledger.total(HOT_CUSTOMER) == oracle
 
 
 def test_durable_log_is_always_complete(tmp_path: Path):
-    """Even when the in-memory total races, the append-only log holds every event, so a
-    rebuild reconciles exactly. This isolates the bug to the aggregation cache."""
-    orch, oracle = _run_same_customer(tmp_path)
+    """The append-only log holds every event, so a rebuild reconciles exactly. This is
+    the ledger of record; the in-memory total is just a (now-correct) cache."""
+    orch, oracle = _run_same_customer(tmp_path, num_shards=N_SHARDS)
     log_path = orch.bus.ledger_path
     orch.ledger.close()
 

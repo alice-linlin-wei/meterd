@@ -10,11 +10,13 @@ it (atomic rename), applies it to the crash-safe ledger, and deletes the claim.
       (real-time jumps batch backfill). Bounded queue -> explicit backpressure.
       Two separate latency series (pickup vs apply).
 
-      NOTE on lost updates (failure mode B): in this v2-before-fix form, *any* worker
-      can apply *any* event, so two workers can do the read-modify-write on the same
-      customer_id total concurrently and silently drop an increment. Idempotency does
-      NOT help — these are distinct events. v2-after-fix fixes this by partitioning by
-      customer_id (single writer per shard). The fix lives entirely in dispatch.
+      Lost-update fix (failure mode B), partition-by-customer: the worker pool does the
+      parallel I/O (claim, read, parse), then ROUTES each event by
+      crc32(customer_id) % num_shards to one of num_shards single-threaded shard
+      writers. Because a given customer_id always lands on the same shard thread, its
+      per-customer read-modify-write is serialized with NO lock — the way real billing
+      systems shard. (Set num_shards=0 to get the racy v2-before-fix behavior, which is
+      what the lost-update measurement and the before/after benchmark use.)
 
 Why a raw thread pool and not ThreadPoolExecutor: the executor's internal work queue
 is plain FIFO and cannot honor priority. N bare threads on a shared PriorityQueue is
@@ -27,6 +29,7 @@ import itertools
 import queue
 import threading
 import time
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -60,6 +63,16 @@ class _QItem:
     path: Path = field(compare=False)
 
 
+@dataclass(slots=True)
+class _ApplyJob:
+    """A parsed event handed from a worker to its customer's shard writer."""
+
+    event: Event
+    dest: Path        # the claimed file in processing/, deleted after apply
+    claim_perf: float  # perf_counter at claim, to measure apply latency at commit
+    pickup_ms: float
+
+
 class Orchestrator:
     def __init__(
         self,
@@ -70,11 +83,13 @@ class Orchestrator:
         watcher_opts: dict | None = None,
         max_queue: int = 0,            # 0 == unbounded
         backpressure: str = "block",   # "block" | "drop"
+        num_shards: int = 0,           # 0 == apply on the worker (racy); >0 == partition
     ):
         self.bus = Bus(root)
         self.ledger = Ledger(self.bus.ledger_path, widen_race_window=widen_race_window)
         self.metrics = Metrics()
         self.num_workers = num_workers
+        self.num_shards = num_shards
         self.backpressure = backpressure
 
         self._queue: queue.PriorityQueue[_QItem] = queue.PriorityQueue(maxsize=max_queue)
@@ -84,6 +99,12 @@ class Orchestrator:
         self._qlock = threading.Lock()
         self._running = threading.Event()
         self._workers: list[threading.Thread] = []
+        # Partition: one single-threaded writer per shard. A customer_id always routes to
+        # the same shard, so its aggregation is serialized lock-free.
+        self._shard_queues: list[queue.Queue[_ApplyJob | None]] = [
+            queue.Queue() for _ in range(num_shards)
+        ]
+        self._shard_threads: list[threading.Thread] = []
         self._watcher = make_watcher(watcher_kind, self.bus, self._dispatch, **(watcher_opts or {}))
 
         # request/response correlation (v1).
@@ -100,6 +121,10 @@ class Orchestrator:
 
     def start(self) -> None:
         self._running.set()
+        for i in range(self.num_shards):
+            t = threading.Thread(target=self._shard_loop, args=(i,), name=f"shard-{i}", daemon=True)
+            t.start()
+            self._shard_threads.append(t)
         for i in range(self.num_workers):
             t = threading.Thread(target=self._worker_loop, name=f"worker-{i}", daemon=True)
             t.start()
@@ -109,11 +134,18 @@ class Orchestrator:
     def stop(self, timeout: float = 5.0) -> None:
         self._watcher.stop()
         self._running.clear()
+        # Drain the worker pool first so any in-flight job is routed to a shard before we
+        # poison the shards.
         for _ in self._workers:
             self._queue.put(_QItem(*_POISON))
         for t in self._workers:
             t.join(timeout)
         self._workers.clear()
+        for q in self._shard_queues:
+            q.put(None)  # shard poison
+        for t in self._shard_threads:
+            t.join(timeout)
+        self._shard_threads.clear()
         self.ledger.close()
 
     # ---- produce ---------------------------------------------------------------
@@ -198,6 +230,8 @@ class Orchestrator:
                 self._queue.task_done()
 
     def _process(self, path: Path) -> None:
+        """Worker stage: claim + read + parse, then either apply directly (num_shards==0)
+        or route to the customer's shard writer (num_shards>0)."""
         claim_wall = time.time()
         claim_perf = time.perf_counter()
         dest = self.bus.claim(path)
@@ -219,9 +253,32 @@ class Orchestrator:
             self.bus.complete(dest)
             return
 
+        pickup_ms = (claim_wall - event.t_submit) * 1000.0 if event.t_submit else 0.0
+
+        if self.num_shards > 0:
+            # Route by customer_id -> single writer per shard. crc32 is a stable hash
+            # (immune to PYTHONHASHSEED), so routing is deterministic across processes.
+            idx = zlib.crc32(event.customer_id.encode("utf-8")) % self.num_shards
+            self._shard_queues[idx].put(_ApplyJob(event, dest, claim_perf, pickup_ms))
+        else:
+            self._apply_and_finalize(event, dest, claim_perf, pickup_ms)
+
+    def _shard_loop(self, idx: int) -> None:
+        q = self._shard_queues[idx]
+        while True:
+            job = q.get()
+            try:
+                if job is None:  # poison
+                    return
+                self._apply_and_finalize(job.event, job.dest, job.claim_perf, job.pickup_ms)
+            finally:
+                q.task_done()
+
+    def _apply_and_finalize(self, event: Event, dest: Path, claim_perf: float, pickup_ms: float) -> None:
+        """Commit the event to the ledger and finalize (delete claim, record, resolve).
+        When run from a shard thread, all calls for a given customer_id are serialized."""
         result = self.ledger.apply(event)
         apply_ms = (time.perf_counter() - claim_perf) * 1000.0
-        pickup_ms = (claim_wall - event.t_submit) * 1000.0 if event.t_submit else 0.0
         self.bus.complete(dest)
 
         if result.duplicate:
@@ -286,7 +343,11 @@ class Orchestrator:
         return False
 
     def _is_idle(self) -> bool:
+        # A worker increments its shard's unfinished count (queue.put) before its own
+        # task_done on the main queue, so an in-flight job is never invisible to both.
         if self._queue.unfinished_tasks > 0:
+            return False
+        if any(q.unfinished_tasks > 0 for q in self._shard_queues):
             return False
         if any(self.bus.inbox.iterdir()):
             return False

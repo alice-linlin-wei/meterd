@@ -61,8 +61,9 @@ class Bus:
         The filename carries the priority ('p<NN>_<event_id>.json') so the dispatcher
         can order the queue without opening the file. Priority is clamped to 00..99.
         """
-        if event.t_submit is None:
-            event.t_submit = time.time()
+        # Always stamp: t_submit is "when this event entered the bus", which is now.
+        # (Reclaimed files keep their original stamp because reclaim renames, not submits.)
+        event.t_submit = time.time()
         prio = max(0, min(99, int(event.priority)))
         dest = self.inbox / f"p{prio:02d}_{event.event_id}.json"
         self._atomic_write(dest, event.to_bytes())
