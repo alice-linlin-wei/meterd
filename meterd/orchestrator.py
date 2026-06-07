@@ -1,9 +1,11 @@
-"""v0 orchestrator: watcher -> queue -> single worker -> ledger.
+"""Orchestrator: watcher -> queue -> worker(s) -> ledger.
 
-This is the smallest end-to-end loop: drop an event file, a watcher notices it, a
-single worker thread claims it (atomic rename), applies it to the crash-safe ledger,
-and deletes the claim. Later phases evolve this file (request/response in v1, a
-priority worker pool in v2, reliability hardening in v4).
+The end-to-end loop: drop an event file, a watcher notices it, a worker thread claims
+it (atomic rename), applies it to the crash-safe ledger, and deletes the claim.
+
+  v0  single worker, fire-and-forget.
+  v1  request/response correlation: submit_and_wait() blocks until the event is
+      applied (or times out), via a request_id -> Event registry.
 """
 
 from __future__ import annotations
@@ -11,6 +13,7 @@ from __future__ import annotations
 import queue
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from .bus import Bus
@@ -18,6 +21,16 @@ from .event import Event, InvalidEvent
 from .ledger import Ledger
 from .metrics import Metrics
 from .watcher import make_watcher
+
+
+class RequestTimeout(TimeoutError):
+    """Raised by submit_and_wait when no result arrives before the deadline."""
+
+
+@dataclass(slots=True)
+class _Pending:
+    done: threading.Event
+    result: dict | None = None
 
 
 class Orchestrator:
@@ -39,6 +52,10 @@ class Orchestrator:
         self._worker: threading.Thread | None = None
         self._watcher = make_watcher(watcher_kind, self.bus, self._dispatch, **(watcher_opts or {}))
 
+        # v1: request/response correlation. request_id -> _Pending(Event, result).
+        self._pending: dict[str, _Pending] = {}
+        self._pending_lock = threading.Lock()
+
     # ---- lifecycle -------------------------------------------------------------
 
     def start(self) -> None:
@@ -59,6 +76,42 @@ class Orchestrator:
 
     def submit(self, event: Event) -> Path:
         return self.bus.submit(event)
+
+    def submit_and_wait(self, event: Event, timeout: float = 10.0) -> dict:
+        """Submit an event and block until it's applied. Raises RequestTimeout on timeout.
+
+        Correlation is by request_id: we register a threading.Event *before* writing to
+        the bus (so the worker can never resolve it before we're listening), then wait.
+        A per-request timeout means a lost/stuck worker can't hang the caller forever.
+        """
+        if not event.request_id:
+            import uuid
+
+            event.request_id = uuid.uuid4().hex
+        pending = _Pending(done=threading.Event())
+        with self._pending_lock:
+            self._pending[event.request_id] = pending
+
+        self.bus.submit(event)
+        if not pending.done.wait(timeout):
+            with self._pending_lock:
+                self._pending.pop(event.request_id, None)
+            raise RequestTimeout(f"request {event.request_id} not applied within {timeout}s")
+        return pending.result
+
+    def _resolve(self, event: Event, result: dict) -> None:
+        """Wake any caller blocked in submit_and_wait for this event's request_id."""
+        if not event.request_id:
+            return
+        # Persist the result to outbox too (supports cross-process correlation).
+        import json
+
+        self.bus.write_result(event.request_id, json.dumps(result, separators=(",", ":")).encode())
+        with self._pending_lock:
+            pending = self._pending.pop(event.request_id, None)
+        if pending is not None:
+            pending.result = result
+            pending.done.set()
 
     # ---- watcher callback ------------------------------------------------------
 
@@ -112,6 +165,18 @@ class Orchestrator:
             self.metrics.record_duplicate()
         else:
             self.metrics.record_processed(pickup_ms, apply_ms)
+
+        # v1: wake any caller blocked on this request_id (resolve even on duplicate, so a
+        # retried request still gets an answer).
+        self._resolve(
+            event,
+            {
+                "event_id": event.event_id,
+                "customer_id": result.customer_id,
+                "total": result.total,
+                "duplicate": result.duplicate,
+            },
+        )
 
     @staticmethod
     def _read(path: Path) -> bytes | None:
