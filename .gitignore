@@ -12,3 +12,7 @@ __pycache__/
 
 # OS
 .DS_Store
+
+# Private spec/handoff docs (kept on disk, never published)
+HANDOFF.md
+PYORCHA_PROJECT_PLAN*.md

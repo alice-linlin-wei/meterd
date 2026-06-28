@@ -15,9 +15,8 @@ A chaos test proves it: 10,000 events, the orchestrator SIGKILLed mid-flight and
 restarted, 1,000 duplicate `event_id`s injected, 5% of input corrupted — and the totals
 still reconcile to the penny, with exactly the corrupted files in the dead-letter queue.
 
-> This is a clean-room, generic implementation. Usage/metering events are a generic
-> domain; no employer code, data, or proprietary logic is used. See the IP note in the
-> project plan.
+> This is a clean-room, generic implementation written from scratch. Usage/metering
+> events are a generic domain; no employer code, data, or proprietary logic is used.
 
 ---
 
